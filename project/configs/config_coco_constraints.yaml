@@ -1,0 +1,200 @@
+# =============================================================================
+# Constraint-Aware SGDiff Configuration for COCO
+# =============================================================================
+#
+# This config extends the standard SGDiff config to use:
+# 1. ConstraintAwareCGIP as the conditioning stage (graph + constraints)
+# 2. COCOWithConstraints dataset that derives constraints from GT
+# 3. Higher learning rate for fine-tuning
+#
+# Key differences from config_coco.yaml:
+# - cond_stage_config points to ConstraintAwareCGIP
+# - cond_stage_trainable is True (we train the constraint encoder)
+# - data uses ConstraintDataModuleFromConfig with constraint collation
+#
+# Usage:
+#   python -m project.scripts.train \
+#       --base project/configs/config_coco_constraints.yaml \
+#       -t --gpus 0,
+# =============================================================================
+
+model:
+  # Learning rate - slightly higher for fine-tuning
+  # The constraint encoder and cross-attention layers need to learn quickly
+  base_learning_rate: 1.0e-05
+  
+  # Main model class - same as original SGDiff
+  target: ldm.models.diffusion.ddpm.LatentDiffusion
+  
+  params:
+    # Diffusion schedule parameters (same as original)
+    linear_start: 0.0015
+    linear_end: 0.0195
+    num_timesteps_cond: 1
+    log_every_t: 200
+    timesteps: 1000
+    
+    # Data keys
+    first_stage_key: image
+    cond_stage_key: class_label
+    
+    # Latent space dimensions (256/8 = 32 for f8 VQ-VAE)
+    image_size: 32
+    channels: 4
+    
+    # IMPORTANT: Set to True so we can train the constraint encoder
+    cond_stage_trainable: true
+    
+    # Cross-attention conditioning
+    conditioning_key: crossattn
+    
+    # Method to call on cond_stage_model
+    cond_stage_forward: encode_graph_local_global
+    
+    # Metric to monitor for checkpointing
+    monitor: val/loss_simple_ema
+    
+    # =========================================================================
+    # UNet Configuration
+    # =========================================================================
+    # Same architecture as original SGDiff
+    # The cross-attention layers will attend to both graph and constraint tokens
+    unet_config:
+      target: ldm.modules.diffusionmodules.openaimodel.UNetModel
+      params:
+        image_size: 32
+        in_channels: 4
+        out_channels: 4
+        model_channels: 256
+        
+        # Attention at multiple resolutions
+        attention_resolutions:
+        - 4
+        - 2
+        - 1
+        
+        num_res_blocks: 2
+        
+        # Channel multipliers for each resolution level
+        channel_mult:
+        - 1
+        - 2
+        - 4
+        
+        num_head_channels: 32
+        
+        # Enable spatial transformer for cross-attention
+        use_spatial_transformer: true
+        transformer_depth: 1
+        
+        # Context dimensions
+        # context_local_dim: Input dimension for local features (embed_dim * 3)
+        # context_dim: Output dimension after projection
+        context_local_dim: 1536  # 512 * 3
+        context_dim: 512
+    
+    # =========================================================================
+    # First Stage (VQ-VAE) Configuration
+    # =========================================================================
+    # Pretrained image encoder/decoder - kept frozen
+    first_stage_config:
+      target: ldm.models.autoencoder.VQModelInterface
+      params:
+        embed_dim: 4
+        n_embed: 16384
+        
+        # Path to pretrained VQ-VAE
+        ckpt_path: pretrained/vq-f8-model.ckpt
+        
+        # Encoder/decoder architecture
+        ddconfig:
+          double_z: false
+          z_channels: 4
+          resolution: 256
+          in_channels: 3
+          out_ch: 3
+          ch: 128
+          ch_mult:
+          - 1
+          - 2
+          - 2
+          - 4
+          num_res_blocks: 2
+          attn_resolutions:
+          - 32
+          dropout: 0.0
+        
+        # No loss needed (frozen)
+        lossconfig:
+          target: torch.nn.Identity
+    
+    # =========================================================================
+    # Conditioning Stage (ConstraintAwareCGIP) Configuration
+    # =========================================================================
+    # This is the key change: we use our wrapper that combines CGIP + constraints
+    cond_stage_config:
+      target: project.models.constraint_aware_cgip.ConstraintAwareCGIP
+      params:
+        # CGIP parameters (must match pretrained checkpoint)
+        num_objs: 184        # COCO object categories
+        num_preds: 7         # Spatial predicates
+        layers: 5            # GNN layers
+        width: 512           # Hidden dimension
+        embed_dim: 512       # Output embedding dimension
+        
+        # Path to pretrained CGIP (scene graph encoder)
+        ckpt_path: pretrained/sip_coco.pt
+        
+        # Constraint encoder parameters
+        num_constraint_types: 6   # pad, count_exact, count_min, count_max, exists, not_exists
+        max_constraints: 10       # Max constraints per image
+
+# =============================================================================
+# Data Configuration
+# =============================================================================
+data:
+  # Use our custom DataModule that handles constraints
+  target: project.data.datamodule.ConstraintDataModuleFromConfig
+  
+  params:
+    batch_size: 8          # Adjust based on GPU memory
+    num_workers: 4         # DataLoader workers
+    wrap: false
+    
+    # Training dataset
+    train:
+      target: project.data.coco_with_constraints.COCOWithConstraints
+      params:
+        image_dir: ./datasets/coco/images/train2017
+        instances_json: ./datasets/coco/annotations/instances_train2017.json
+        stuff_json: ./datasets/coco/annotations/stuff_train2017.json
+        stuff_only: true
+        image_size: 256
+        max_constraints_per_image: 10
+    
+    # Validation dataset
+    validation:
+      target: project.data.coco_with_constraints.COCOWithConstraints
+      params:
+        image_dir: ./datasets/coco/images/val2017
+        instances_json: ./datasets/coco/annotations/instances_val2017.json
+        stuff_json: ./datasets/coco/annotations/stuff_val2017.json
+        stuff_only: true
+        image_size: 256
+        max_constraints_per_image: 10
+
+# =============================================================================
+# Lightning Trainer Configuration
+# =============================================================================
+lightning:
+  callbacks:
+    image_logger:
+      target: trainer.ImageLogger
+      params:
+        batch_frequency: 5000    # Log images every N batches
+        max_images: 8            # Max images to log
+        increase_log_steps: false
+  
+  trainer:
+    benchmark: true              # Enable cudnn benchmarking
+    accumulate_grad_batches: 2   # Effective batch size = 8 * 2 = 16
